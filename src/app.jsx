@@ -1,13 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { createHostedBookings } from "./hosted-bookings.js";
 
-/* ============================================================
-   CONFIG — edit these two values if your backend changes
-   ============================================================ */
-const API_URL = "https://script.google.com/macros/s/AKfycbzHEtFbPBd9LBd6GOAdceJmp_b_Z4E7uISiPXaB3y_J1V_wEOnZDMgVbFo7XaSF_ZSS-A/exec";
-// Optional shared secret. Leave "" to disable. If set, it is sent with every
-// write — your Apps Script should verify it (see README).
-const API_SECRET = "";
+const API_URL = "/api/bookings";
+const hosted = typeof PET_CALENDAR_APPS_SCRIPT_URL === "string"
+  ? createHostedBookings(PET_CALENDAR_APPS_SCRIPT_URL, normalizeBooking)
+  : null;
 
 /* ============================================================
    CONSTANTS
@@ -62,13 +60,6 @@ function daysInclusive(startISO, endISO) {
   return Math.round((b - a) / DAY_MS) + 1;
 }
 
-function addDaysISO(iso, n) {
-  const d = parseISO(iso);
-  if (!d) return iso;
-  d.setDate(d.getDate() + n);
-  return toLocalISO(d);
-}
-
 /** "YYYY-MM-DD" -> "DD.MM.YYYY" */
 function fmtDMY(iso) {
   if (!iso) return "";
@@ -105,18 +96,36 @@ function parsePrice(v) {
   return Number.isFinite(n) ? n : 0;
 }
 
+const MAX_PRICE_CENTS = 999999999;
+const rubles = new Intl.NumberFormat("ru-RU", {
+  style: "currency", currency: "RUB", minimumFractionDigits: 0, maximumFractionDigits: 2,
+});
+
 function fmtMoney(n) {
-  return `${Math.round(n).toLocaleString("ru-RU")} ₽`;
+  return rubles.format(n);
 }
 
-/** Pick readable text color for a hex background (fixes unreadable black-on-dark-purple labels) */
+function parsePriceCents(value) {
+  const match = /^(\d+)(?:[,.](\d{0,2}))?$/.exec(value.trim());
+  if (!match) return null;
+  const cents = Number(match[1]) * 100 + Number((match[2] ?? "").padEnd(2, "0"));
+  return Number.isSafeInteger(cents) && cents <= MAX_PRICE_CENTS ? cents : null;
+}
+
+function formatPriceInput(cents) {
+  return cents == null ? "" : String(cents / 100).replace(".", ",");
+}
+
+/** Select the text color with the higher WCAG contrast ratio. */
 function textColorFor(bg) {
   const m = /^#?([0-9a-f]{6})$/i.exec(bg || "");
-  if (!m) return "#1f2937";
+  if (!m) return "#000000";
   const n = parseInt(m[1], 16);
-  const r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
-  const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
-  return lum > 0.62 ? "#1f2937" : "#ffffff";
+  const [r, g, b] = [(n >> 16) & 255, (n >> 8) & 255, n & 255]
+    .map((channel) => channel / 255)
+    .map((channel) => channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4);
+  const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return (luminance + 0.05) / 0.05 >= 1.05 / (luminance + 0.05) ? "#000000" : "#ffffff";
 }
 
 /* ============================================================
@@ -158,11 +167,6 @@ function computeMonthStats(bookings, year, month) {
   return { earnings: Math.round(earnings), bookedDays: bookedDays.size, activeCount };
 }
 
-/* ============================================================
-   API LAYER — same wire contract as the original app:
-     GET  API_URL            -> [{id, petName, startDate, endDate, price, color}]
-     POST API_URL {action:"save"|"delete", data:{...}}   (no-cors, opaque)
-   ============================================================ */
 function normalizeBooking(b) {
   return {
     id: String(b?.id ?? ""),
@@ -171,27 +175,42 @@ function normalizeBooking(b) {
     endDate: String(b?.endDate ?? "").split("T")[0],
     price: parsePrice(b?.price),
     color: b?.color || PRESET_COLORS[0],
+    pricingMode: b?.pricingMode === "daily" && Number.isSafeInteger(b.dailyRateCents) ? "daily" : "total",
+    dailyRateCents: b?.dailyRateCents,
   };
 }
 
 async function apiFetchBookings() {
-  const res = await fetch(API_URL, { cache: "no-store" });
+  if (hosted) return hosted.list();
+  const res = await fetch(API_URL, { cache: "no-store", signal: AbortSignal.timeout(16000) });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const data = await res.json();
   if (!Array.isArray(data)) throw new Error("Unexpected payload");
   return data.filter((b) => b && b.id != null && b.id !== "").map(normalizeBooking);
 }
 
-async function apiPost(action, payload) {
-  const body = { action, data: payload };
-  if (API_SECRET) body.secret = API_SECRET;
-  await fetch(API_URL, {
-    method: "POST",
-    mode: "no-cors", // same as the original app — response is intentionally opaque
-    cache: "no-cache",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
+async function apiPost(action, data, requestId) {
+  if (hosted) return hosted.write(action, data, requestId);
+  let res;
+  let result;
+  try {
+    res = await fetch(API_URL, {
+      method: "POST",
+      cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action, data, requestId }),
+      signal: AbortSignal.timeout(45000),
+    });
+    result = await res.json();
+  } catch {
+    throw new Error("Сервер не подтвердил операцию. Попробуйте ещё раз.");
+  }
+  if (!res.ok || result?.ok !== true) {
+    throw new Error(result?.error || "Сервер не подтвердил операцию. Попробуйте ещё раз.");
+  }
+  if (action === "save" && result.booking?.id === data.id) return normalizeBooking(result.booking);
+  if (action === "delete" && result.id === data.id) return result;
+  throw new Error("Ответ сервера не содержит подтверждения операции. Попробуйте ещё раз.");
 }
 
 function makeId() {
@@ -233,43 +252,83 @@ function EmptyState({ icon, children }) {
 /* ============================================================
    BOOKING MODAL (add / edit)
    ============================================================ */
-function BookingModal({ initial, editing, onClose, onSave, onDelete }) {
+function BookingModal({ initial, editing, onClose, onWrite }) {
   const [petName, setPetName] = useState(initial.petName || "");
   const [startDate, setStartDate] = useState(initial.startDate);
   const [endDate, setEndDate] = useState(initial.endDate);
-  const [price, setPrice] = useState(initial.price ? String(initial.price) : "");
+  const [pricingMode, setPricingMode] = useState(initial.pricingMode ?? "total");
+  const [quote, setQuote] = useState(() => ({
+    mode: initial.pricingMode ?? "total",
+    value: formatPriceInput(initial.pricingMode === "daily"
+      ? initial.dailyRateCents : editing ? Math.round(initial.price * 100) : null),
+  }));
   const [color, setColor] = useState(initial.color || PRESET_COLORS[0]);
-
-  // Scroll-lock + Escape handling with guaranteed cleanup (fixed: original
-  // relied on a manual timer and could leave the page frozen)
-  useEffect(() => {
-    document.body.classList.add("modal-open");
-    const onKey = (e) => {
-      if (e.key === "Escape") onClose();
-    };
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.body.classList.remove("modal-open");
-      document.removeEventListener("keydown", onKey);
-    };
+  const [pending, setPending] = useState(false);
+  const [writeError, setWriteError] = useState("");
+  const busy = useRef(false);
+  const bookingId = useRef(initial.id);
+  const lastOperation = useRef(null);
+  const dialogRef = useRef(null);
+  const titleRef = useRef(null);
+  const dismiss = useCallback(() => {
+    if (!busy.current) onClose();
   }, [onClose]);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    dialog.showModal();
+    titleRef.current.focus();
+    document.body.classList.add("modal-open");
+    return () => {
+      dialog.close();
+      document.body.classList.remove("modal-open");
+    };
+  }, []);
 
   const days = daysInclusive(startDate, endDate);
   const datesValid = days > 0;
-  const priceNum = parsePrice(price);
-  const perDay = datesValid && priceNum > 0 ? priceNum / days : null;
-  const canSubmit = petName.trim().length > 0 && datesValid;
+  const enteredCents = parsePriceCents(quote.value);
+  const convertedCents = enteredCents == null || !datesValid ? null
+    : pricingMode === "daily" ? Math.round(enteredCents / days) : enteredCents * days;
+  const price = quote.mode === pricingMode || enteredCents == null || !datesValid
+    ? quote.value : formatPriceInput(convertedCents);
+  const valueCents = parsePriceCents(price);
+  const totalCents = (valueCents ?? 0) * (pricingMode === "daily" && datesValid ? days : 1);
+  const priceInvalid = (price.trim() !== "" && valueCents == null) || totalCents > MAX_PRICE_CENTS;
+  const canSubmit = petName.trim().length > 0 && datesValid && !priceInvalid && !pending;
+
+  async function submit(action, data) {
+    if (busy.current) return;
+    const signature = JSON.stringify({ action, data });
+    if (lastOperation.current?.signature !== signature) {
+      lastOperation.current = { signature, id: makeId() };
+    }
+    busy.current = true;
+    setPending(true);
+    setWriteError("");
+    try {
+      await onWrite(action, data, lastOperation.current.id, editing);
+    } catch (error) {
+      setWriteError(error.message);
+    } finally {
+      busy.current = false;
+      setPending(false);
+    }
+  }
 
   function handleSubmit(e) {
     e.preventDefault();
     if (!canSubmit) return;
-    onSave({
-      id: initial.id || makeId(),
+    bookingId.current ||= makeId();
+    submit("save", {
+      id: bookingId.current,
       petName: petName.trim(),
       startDate,
       endDate,
-      price: priceNum,
+      price: totalCents / 100,
       color,
+      pricingMode,
+      ...(pricingMode === "daily" && { dailyRateCents: valueCents ?? 0 }),
     });
   }
 
@@ -280,16 +339,27 @@ function BookingModal({ initial, editing, onClose, onSave, onDelete }) {
   }
 
   return (
-    <div className="modal-overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal-card" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <dialog
+      className="modal-card"
+      aria-labelledby="modalTitle"
+      ref={dialogRef}
+      onCancel={(event) => { event.preventDefault(); dismiss(); }}
+      onClick={(event) => {
+        if (event.target !== event.currentTarget) return;
+        const bounds = event.currentTarget.getBoundingClientRect();
+        if (event.clientX < bounds.left || event.clientX > bounds.right ||
+            event.clientY < bounds.top || event.clientY > bounds.bottom) dismiss();
+      }}
+    >
         <div className="modal-header">
-          <h2 id="modalTitle">{editing ? "✏️ Редактировать бронь" : "➕ Новая бронь"}</h2>
-          <button type="button" className="icon-btn" aria-label="Закрыть" onClick={onClose}>
+          <h2 id="modalTitle" tabIndex={-1} ref={titleRef}>{editing ? "✏️ Редактировать бронь" : "➕ Новая бронь"}</h2>
+          <button type="button" className="icon-btn" aria-label="Закрыть" onClick={dismiss} disabled={pending}>
             ✕
           </button>
         </div>
 
-        <form onSubmit={handleSubmit}>
+        <form onSubmit={handleSubmit} aria-busy={pending}>
+          <fieldset className="booking-fields" disabled={pending}>
           <div className="form-group">
             <label htmlFor="petName">Кличка питомца</label>
             <input
@@ -299,7 +369,6 @@ function BookingModal({ initial, editing, onClose, onSave, onDelete }) {
               onChange={(e) => setPetName(e.target.value)}
               placeholder="Например: Барсик"
               maxLength={60}
-              autoFocus={!editing}
               required
             />
           </div>
@@ -335,19 +404,32 @@ function BookingModal({ initial, editing, onClose, onSave, onDelete }) {
           ) : null}
 
           <div className="form-group">
-            <label htmlFor="price">Цена за всю передержку</label>
+            <fieldset className="pricing-mode">
+              <legend>Как задать цену</legend>
+              <div className="pricing-options">
+                <label><input type="radio" name="pricingMode" value="total" checked={pricingMode === "total"} onChange={() => setPricingMode("total")} />За весь период</label>
+                <label><input type="radio" name="pricingMode" value="daily" checked={pricingMode === "daily"} onChange={() => setPricingMode("daily")} />За день</label>
+              </div>
+            </fieldset>
+            <label htmlFor="price">{pricingMode === "daily" ? "Цена за день, ₽" : "Цена за весь период, ₽"}</label>
             <input
               id="price"
-              type="number"
+              type="text"
               inputMode="decimal"
-              min="0"
-              step="0.01"
               value={price}
-              onChange={(e) => setPrice(e.target.value)}
+              onChange={(e) => setQuote({ mode: pricingMode, value: e.target.value })}
               placeholder="0"
+              maxLength={14}
+              aria-invalid={priceInvalid || undefined}
+              aria-describedby={priceInvalid || (datesValid && valueCents != null) ? "price-detail" : undefined}
             />
-            {perDay != null ? (
-              <p className="field-comment">📊 Цена за день: {fmtMoney(perDay)}</p>
+            {priceInvalid ? (
+              <p className="field-comment field-comment-error" id="price-detail">Укажите сумму от 0 до {fmtMoney(MAX_PRICE_CENTS / 100)} с точностью до копеек.</p>
+            ) : datesValid && valueCents != null ? (
+              <p className="price-detail" id="price-detail" aria-live="polite">
+                {pricingMode === "daily" ? "За весь период" : "За день"}
+                <strong>{fmtMoney(pricingMode === "daily" ? totalCents / 100 : Math.round(totalCents / days) / 100)}</strong>
+              </p>
             ) : null}
           </div>
 
@@ -369,6 +451,7 @@ function BookingModal({ initial, editing, onClose, onSave, onDelete }) {
                     className={`color-preset${c === color ? " selected" : ""}`}
                     style={{ backgroundColor: c }}
                     aria-label={`Цвет ${c}`}
+                    aria-pressed={c === color}
                     onClick={() => setColor(c)}
                   />
                 ))}
@@ -379,178 +462,212 @@ function BookingModal({ initial, editing, onClose, onSave, onDelete }) {
             </div>
           </div>
 
+          </fieldset>
+          {writeError && <p className="write-error" role="alert">{writeError}</p>}
           <div className="modal-actions">
             <button type="submit" className="btn btn-primary" disabled={!canSubmit}>
-              {editing ? "💾 Сохранить" : "Добавить бронь"}
+              {pending ? "Ждём подтверждения Google Sheets…" : editing ? "Сохранить" : "Добавить бронь"}
             </button>
             {editing ? (
               <button
                 type="button"
                 className="btn btn-danger"
-                onClick={() => onDelete(initial)}
+                disabled={pending}
+                onClick={() => {
+                  if (window.confirm(`Удалить бронь «${initial.petName}»?`)) submit("delete", { id: initial.id });
+                }}
               >
                 🗑 Удалить
               </button>
             ) : null}
-            <button type="button" className="btn btn-ghost" onClick={onClose}>
+            <button type="button" className="btn btn-ghost" onClick={dismiss} disabled={pending}>
               Отмена
             </button>
           </div>
         </form>
-      </div>
-    </div>
+    </dialog>
   );
 }
 
-/* ============================================================
-   DAY MODAL — list of bookings overlapping one calendar day
-   ============================================================ */
-function DayModal({ dateISO, bookings, onClose, onEdit, onAdd }) {
+const dateLabel = new Intl.DateTimeFormat("ru-RU", {
+  weekday: "long", day: "numeric", month: "long",
+});
+
+function describeDay(iso) {
+  return dateLabel.format(parseISO(iso));
+}
+
+function BookingRows({ bookings, onSelect }) {
+  return (
+    <ul className="booking-list">
+      {bookings.map((booking) => (
+        <li key={booking.id}>
+          <button type="button" className="booking-row" onClick={(event) => onSelect(booking, event)}>
+            <span className="legend-dot" style={{ backgroundColor: booking.color }} aria-hidden="true" />
+            <span className="booking-name">{booking.petName}</span>
+            <span className="booking-dates">{fmtDMY(booking.startDate)} — {fmtDMY(booking.endDate)}</span>
+            <span className="booking-price">{fmtMoney(booking.price)}</span>
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function DayDialog({ dateISO, bookings, onEdit, onAdd, onClose }) {
+  const dialogRef = useRef(null);
   useEffect(() => {
+    const dialog = dialogRef.current;
+    dialog.showModal();
     document.body.classList.add("modal-open");
-    const onKey = (e) => {
-      if (e.key === "Escape") onClose();
-    };
-    document.addEventListener("keydown", onKey);
     return () => {
+      dialog.close();
       document.body.classList.remove("modal-open");
-      document.removeEventListener("keydown", onKey);
     };
-  }, [onClose]);
+  }, []);
 
   return (
-    <div className="modal-overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal-card modal-card-slim" role="dialog" aria-modal="true" aria-labelledby="dayModalTitle">
-        <div className="modal-header">
-          <h2 id="dayModalTitle">📅 {fmtDMY(dateISO)}</h2>
-          <button type="button" className="icon-btn" aria-label="Закрыть" onClick={onClose}>
-            ✕
-          </button>
-        </div>
-
-        {bookings.length === 0 ? (
-          <EmptyState icon="🐾">В этот день никого нет</EmptyState>
-        ) : (
-          <ul className="day-list">
-            {bookings.map((b) => (
-              <li key={b.id}>
-                <button type="button" className="day-list-item" onClick={() => onEdit(b)}>
-                  <span className="legend-dot" style={{ backgroundColor: b.color }} />
-                  <span className="day-list-name">{b.petName}</span>
-                  <span className="day-list-meta">
-                    {fmtDMY(b.startDate)} — {fmtDMY(b.endDate)} · {fmtMoney(b.price)}
-                  </span>
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-
-        <div className="modal-actions">
-          <button type="button" className="btn btn-primary" onClick={onAdd}>
-            ➕ Бронь на этот день
-          </button>
-        </div>
+    <dialog
+      className="modal-card day-dialog"
+      aria-labelledby="day-heading"
+      ref={dialogRef}
+      onCancel={(event) => { event.preventDefault(); onClose(); }}
+    >
+      <div className="modal-header">
+        <h2 id="day-heading">{describeDay(dateISO)}</h2>
+        <button type="button" className="icon-btn" aria-label="Закрыть" onClick={onClose}>✕</button>
       </div>
-    </div>
+      <BookingRows bookings={bookings} onSelect={onEdit} />
+      <div className="modal-actions">
+        <button type="button" className="btn btn-ghost" onClick={onAdd}>Добавить на этот день</button>
+      </div>
+    </dialog>
   );
 }
 
-/* ============================================================
-   CALENDAR
-   ============================================================ */
-const MAX_BARS_PER_DAY = 3;
+const VISIBLE_TRACKS = 3;
 
-function DayCell({ cell, bookings, onBarClick, onMoreClick, onEmptyClick }) {
-  const visible = bookings.slice(0, MAX_BARS_PER_DAY);
-  const hiddenCount = bookings.length - visible.length;
+function weekBookingTracks(week, bookings) {
+  const first = week[0].iso;
+  const last = week[6].iso;
+  const weekBookings = bookings.filter((b) => b.startDate <= last && b.endDate >= first && b.startDate <= b.endDate)
+    .sort((a, b) => a.startDate.localeCompare(b.startDate) || b.endDate.localeCompare(a.endDate) || a.id.localeCompare(b.id));
+  const lastByTrack = [];
+  return weekBookings.map((booking) => {
+    const start = week.findIndex((cell) => cell.iso >= booking.startDate);
+    const end = week.findLastIndex((cell) => cell.iso <= booking.endDate);
+    const available = lastByTrack.findIndex((lastDay) => lastDay < start);
+    const track = available < 0 ? lastByTrack.length : available;
+    lastByTrack[track] = end;
+    return { booking, start, end, track };
+  });
+}
+
+function Calendar({ view, selectedDate, bookings, bookingsByDay, onSelect, onAdd, onMore, onEdit }) {
+  const cells = useMemo(() => buildMonthMatrix(view.y, view.m), [view.y, view.m]);
+  const weeks = useMemo(() => Array.from({ length: 6 }, (_, idx) => {
+    const days = cells.slice(idx * 7, idx * 7 + 7);
+    return { days, tracks: weekBookingTracks(days, bookings) };
+  }), [cells, bookings]);
+  const dateButtons = useRef(new Map());
+  const tabDate = cells.some((cell) => cell.iso === selectedDate) ? selectedDate : cells.find((cell) => cell.inMonth).iso;
+
+  function handleDateKey(event, index) {
+    const offset = {
+      ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7,
+      Home: -(index % 7), End: 6 - (index % 7),
+    }[event.key];
+    if (offset == null) return;
+    event.preventDefault();
+    const next = cells[index + offset];
+    if (!next) return;
+    onSelect(next.iso);
+    dateButtons.current.get(next.iso)?.focus();
+  }
 
   return (
-    <div
-      className={`cell${cell.inMonth ? "" : " cell-out"}${cell.isToday ? " cell-today" : ""}`}
-      onClick={() => onEmptyClick(cell.iso)}
-    >
-      <div className="cell-top">
-        <span className="cell-num">
-          {cell.day}
-          {cell.day === 1 ? <span className="cell-month-short"> {MONTH_NAMES[parseISO(cell.iso).getMonth()].slice(0, 3).toLowerCase()}</span> : null}
-        </span>
-        {cell.isToday ? <span className="today-dot" title="Сегодня" /> : null}
+    <section className="calendar-wrap" aria-label="Календарь на месяц">
+      <div className="weekdays" aria-hidden="true">
+        {WEEKDAYS.map((day) => <div className="weekday" key={day}>{day}</div>)}
       </div>
-
-      <div className="cell-bars">
-        {visible.map((b) => {
-          const isSingle = b.startDate === b.endDate;
-          const cls = isSingle
-            ? "bar bar-single"
-            : cell.iso === b.startDate
-              ? "bar bar-start"
-              : cell.iso === b.endDate
-                ? "bar bar-end"
-                : "bar bar-middle";
-          return (
-            <button
-              key={b.id}
-              type="button"
-              className={cls}
-              style={{ backgroundColor: b.color, color: textColorFor(b.color) }}
-              title={`${b.petName}: ${fmtDMY(b.startDate)} — ${fmtDMY(b.endDate)}, ${fmtMoney(b.price)}`}
-              onClick={(e) => {
-                e.stopPropagation();
-                onBarClick(b);
-              }}
-            >
-              {b.petName}
-            </button>
-          );
-        })}
-        {hiddenCount > 0 ? (
-          <button
-            type="button"
-            className="bar-more"
-            onClick={(e) => {
-              e.stopPropagation();
-              onMoreClick(cell.iso);
+      <div className="calendar">
+        {weeks.map(({ days, tracks }, weekIndex) => (
+          <div
+            className="calendar-week"
+            key={days[0].iso}
+            style={{
+              "--lane-a": tracks.length ? "24px" : "0px",
+              "--lane-b": tracks.some(({ track }) => track >= 1) ? "24px" : "0px",
+              "--lane-c": tracks.some(({ track }) => track >= 2) ? "24px" : "0px",
             }}
           >
-            +{hiddenCount} ещё
-          </button>
-        ) : null}
-      </div>
-    </div>
-  );
-}
-
-function Calendar({ view, bookingsByDay, onBarClick, onMoreClick, onEmptyClick }) {
-  const cells = useMemo(() => buildMonthMatrix(view.y, view.m), [view.y, view.m]);
-  return (
-    <div className="calendar-wrap">
-      <div className="weekdays">
-        {WEEKDAYS.map((w) => (
-          <div key={w} className="weekday">
-            {w}
+            {days.map((cell, dayIndex) => {
+              const count = bookingsByDay.get(cell.iso)?.length ?? 0;
+              const hidden = tracks.filter(({ start, end, track }) => track >= VISIBLE_TRACKS && dayIndex >= start && dayIndex <= end).length;
+              return (
+                <React.Fragment key={cell.iso}>
+                <button
+                  type="button"
+                  ref={(node) => {
+                    if (node) dateButtons.current.set(cell.iso, node);
+                    else dateButtons.current.delete(cell.iso);
+                  }}
+                  className={`cell calendar-day${cell.inMonth ? "" : " cell-out"}${cell.isToday ? " cell-today" : ""}`}
+                  style={{ gridColumn: dayIndex + 1 }}
+                  data-date={cell.iso}
+                  aria-label={`${describeDay(cell.iso)}, броней: ${count}`}
+                  aria-current={cell.isToday ? "date" : undefined}
+                  aria-pressed={selectedDate === cell.iso}
+                  tabIndex={tabDate === cell.iso ? 0 : -1}
+                  onFocus={() => onSelect(cell.iso)}
+                  onClick={(event) => onAdd(cell.iso, event)}
+                  onKeyDown={(event) => handleDateKey(event, weekIndex * 7 + dayIndex)}
+                >
+                  <span className="cell-top" aria-hidden="true">
+                    <span className="cell-num">
+                      {cell.day}
+                      {cell.day === 1 && <span className="cell-month-short"> {MONTH_NAMES[parseISO(cell.iso).getMonth()].slice(0, 3).toLowerCase()}</span>}
+                    </span>
+                    {cell.isToday && <span className="today-dot" />}
+                  </span>
+                </button>
+                {hidden > 0 && (
+                  <button
+                    type="button"
+                    className="day-extra"
+                    style={{ gridColumn: dayIndex + 1 }}
+                    aria-label={`Все брони за ${describeDay(cell.iso)}`}
+                    onClick={(event) => onMore(cell.iso, event)}
+                  >
+                    +{hidden} ещё
+                  </button>
+                )}
+                </React.Fragment>
+              );
+            })}
+            {tracks.filter(({ track }) => track < VISIBLE_TRACKS).map(({ booking, start, end, track }) => (
+              <button
+                type="button"
+                key={booking.id}
+                className="bar week-bar"
+                style={{
+                  gridColumn: `${start + 1} / ${end + 2}`, gridRow: track + 2,
+                  backgroundColor: booking.color, color: textColorFor(booking.color),
+                }}
+                aria-label={`${booking.petName}, ${fmtDMY(booking.startDate)} — ${fmtDMY(booking.endDate)}`}
+                title={`${booking.petName} · ${fmtDMY(booking.startDate)} — ${fmtDMY(booking.endDate)}`}
+                onClick={(event) => onEdit(booking, event)}
+              >
+                {booking.petName}
+              </button>
+            ))}
           </div>
         ))}
       </div>
-      <div className="calendar">
-        {cells.map((cell) => (
-          <DayCell
-            key={cell.iso}
-            cell={cell}
-            bookings={bookingsByDay.get(cell.iso) || []}
-            onBarClick={onBarClick}
-            onMoreClick={onMoreClick}
-            onEmptyClick={onEmptyClick}
-          />
-        ))}
-      </div>
-    </div>
+    </section>
   );
 }
 
-/* ============================================================
-   LEGEND (active / archive)
-   ============================================================ */
 function Legend({ bookings, tab, setTab, query, setQuery, onEdit }) {
   const today = todayISO();
   const q = query.trim().toLowerCase();
@@ -571,11 +688,18 @@ function Legend({ bookings, tab, setTab, query, setQuery, onEdit }) {
   return (
     <section className="legend">
       <div className="legend-head">
-        <div className="tabs" role="tablist">
+        <div className="tabs" role="tablist" aria-label="Статус брони" onKeyDown={(event) => {
+          if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+          event.preventDefault();
+          const next = event.key === "Home" ? "active" : event.key === "End" ? "archive" : tab === "active" ? "archive" : "active";
+          setTab(next);
+          event.currentTarget.querySelectorAll("[role=tab]")[next === "active" ? 0 : 1].focus();
+        }}>
           <button
             type="button"
             role="tab"
             aria-selected={tab === "active"}
+            tabIndex={tab === "active" ? 0 : -1}
             className={`tab${tab === "active" ? " active" : ""}`}
             onClick={() => setTab("active")}
           >
@@ -585,6 +709,7 @@ function Legend({ bookings, tab, setTab, query, setQuery, onEdit }) {
             type="button"
             role="tab"
             aria-selected={tab === "archive"}
+            tabIndex={tab === "archive" ? 0 : -1}
             className={`tab${tab === "archive" ? " active" : ""}`}
             onClick={() => setTab("archive")}
           >
@@ -615,7 +740,7 @@ function Legend({ bookings, tab, setTab, query, setQuery, onEdit }) {
             const days = daysInclusive(b.startDate, b.endDate);
             return (
               <li key={b.id}>
-                <button type="button" className="legend-item" onClick={() => onEdit(b)}>
+                <button type="button" className="legend-item" onClick={(event) => onEdit(b, event)}>
                   <span className="legend-dot" style={{ backgroundColor: b.color }} />
                   <span className="legend-main">
                     <span className="legend-name">{b.petName}</span>
@@ -642,6 +767,7 @@ function App() {
   const [bookings, setBookings] = useState([]);
   const [phase, setPhase] = useState("loading"); // loading | ready | error
   const [syncing, setSyncing] = useState(false);
+  const [writing, setWriting] = useState(false);
   const [lastUpdated, setLastUpdated] = useState(null);
   const [view, setView] = useState(() => {
     const t = new Date();
@@ -649,14 +775,46 @@ function App() {
   });
   const [tab, setTab] = useState("active");
   const [query, setQuery] = useState("");
-  const [modal, setModal] = useState(null); // {type:'add',dateISO} | {type:'edit',booking} | {type:'day',dateISO}
+  const [selectedDate, setSelectedDate] = useState(todayISO);
+  const [modal, setModal] = useState(null);
   const [toast, setToast] = useState(null);
+  const addButtonRef = useRef(null);
+  const modalTrigger = useRef(null);
 
   const toastTimer = useRef(null);
-  const refreshTimer = useRef(null);
   // Fixed: request sequencing guard — prevents stale responses from
   // overwriting fresher state when multiple fetches race
   const fetchSeq = useRef(0);
+
+  const closeModal = useCallback(() => {
+    setModal(null);
+    requestAnimationFrame(() => {
+      const target = modalTrigger.current?.isConnected ? modalTrigger.current : addButtonRef.current;
+      target?.focus({ preventScroll: true });
+    });
+  }, []);
+
+  function openBooking(next, event) {
+    modalTrigger.current = event.currentTarget;
+    setModal(next);
+  }
+
+  function openEdit(booking, event) {
+    openBooking({ type: "edit", booking }, event);
+  }
+
+  function showToday() {
+    const now = new Date();
+    setView({ y: now.getFullYear(), m: now.getMonth() });
+    setSelectedDate(toLocalISO(now));
+  }
+
+  function changeMonth(offset) {
+    const first = new Date(view.y, view.m + offset, 1);
+    const now = new Date();
+    setView({ y: first.getFullYear(), m: first.getMonth() });
+    setSelectedDate(toLocalISO(now.getFullYear() === first.getFullYear() && now.getMonth() === first.getMonth() ? now : first));
+  }
 
   const showToast = useCallback((msg, type = "success") => {
     setToast({ msg, type, key: Date.now() });
@@ -678,7 +836,7 @@ function App() {
       } catch (err) {
         console.error("Ошибка загрузки данных:", err);
         if (seq === fetchSeq.current && initial) setPhase("error");
-        if (!silent) showToast("Не удалось загрузить данные из Google. Проверьте интернет.", "error");
+        if (seq === fetchSeq.current && !silent) showToast("Не удалось обновить календарь. Попробуйте ещё раз.", "error");
         return false;
       } finally {
         if (seq === fetchSeq.current) setSyncing(false);
@@ -690,86 +848,48 @@ function App() {
   useEffect(() => {
     load({ initial: true });
     return () => {
-      if (refreshTimer.current) clearTimeout(refreshTimer.current);
       if (toastTimer.current) clearTimeout(toastTimer.current);
     };
   }, [load]);
 
-  /** POST → wait a beat for the sheet to commit → refresh from source of truth */
-  const postAndRefresh = useCallback(
-    async (action, payload, successMsg) => {
-      setSyncing(true);
+  const handleWrite = useCallback(
+    async (action, data, requestId, editing) => {
+      ++fetchSeq.current;
+      setSyncing(false);
+      setWriting(true);
       try {
-        await apiPost(action, payload);
-        if (successMsg) showToast(successMsg, "success");
-      } catch (err) {
-        console.error("Ошибка сохранения:", err);
-        showToast("Ошибка при сохранении данных", "error");
+        const result = await apiPost(action, data, requestId);
+        if (action === "delete") {
+          setBookings((prev) => prev.filter((booking) => booking.id !== result.id));
+          showToast("Бронь удалена");
+        } else {
+          setBookings((prev) => prev.some((booking) => booking.id === result.id)
+            ? prev.map((booking) => booking.id === result.id ? result : booking)
+            : [...prev, result]);
+          showToast(editing ? "Бронь обновлена" : "Бронь добавлена");
+        }
+        closeModal();
       } finally {
-        // Apps Script needs a moment to commit before doGet reflects it
-        refreshTimer.current = setTimeout(() => {
-          load({ silent: true });
-        }, 900);
-        setSyncing(false);
+        setWriting(false);
       }
     },
-    [load, showToast]
-  );
-
-  const handleSave = useCallback(
-    (booking) => {
-      const isNew = !bookings.some((b) => b.id === booking.id);
-      // Optimistic UI so the calendar feels instant despite no-cors POST
-      setBookings((prev) => {
-        const idx = prev.findIndex((b) => b.id === booking.id);
-        if (idx === -1) return [...prev, booking];
-        const next = prev.slice();
-        next[idx] = booking;
-        return next;
-      });
-      setModal(null);
-      postAndRefresh("save", booking, isNew ? "Бронь добавлена ✓" : "Бронь обновлена ✓");
-    },
-    [bookings, postAndRefresh]
-  );
-
-  const handleDelete = useCallback(
-    (booking) => {
-      if (!window.confirm(`Удалить бронь «${booking.petName}»?`)) return;
-      setBookings((prev) => prev.filter((b) => b.id !== booking.id));
-      setModal(null);
-      postAndRefresh("delete", { id: booking.id }, "Бронь удалена");
-    },
-    [postAndRefresh]
+    [closeModal, showToast]
   );
 
   /* ---- derived data ---- */
   const bookingsByDay = useMemo(() => {
-    const map = new Map();
-    for (const b of bookings) {
-      if (!parseISO(b.startDate) || !parseISO(b.endDate)) continue;
-      if (b.startDate > b.endDate) continue; // skip corrupt ranges
-      let cur = b.startDate;
-      let guard = 0;
-      while (cur <= b.endDate && guard < 370) {
-        if (!map.has(cur)) map.set(cur, []);
-        map.get(cur).push(b);
-        cur = addDaysISO(cur, 1);
-        guard++;
-      }
-    }
-    return map;
-  }, [bookings]);
+    return new Map(buildMonthMatrix(view.y, view.m).map(({ iso }) => [
+      iso, bookings.filter((b) => b.startDate <= iso && b.endDate >= iso),
+    ]));
+  }, [bookings, view.y, view.m]);
 
   const stats = useMemo(
     () => computeMonthStats(bookings, view.y, view.m),
     [bookings, view.y, view.m]
   );
 
-  const isCurrentMonth = useMemo(() => {
-    const t = new Date();
-    return view.y === t.getFullYear() && view.m === t.getMonth();
-  }, [view]);
+  const now = new Date();
+  const isCurrentMonth = view.y === now.getFullYear() && view.m === now.getMonth();
 
   /* ---- render ---- */
   if (phase === "loading") {
@@ -784,9 +904,9 @@ function App() {
     return (
       <div className="fullscreen-state">
         <EmptyState icon="😿">
-          Не удалось загрузить данные из Google Sheets.
+          Не удалось загрузить брони из Google Sheets.
           <br />
-          Проверьте подключение к интернету.
+          Проверьте подключение и повторите.
         </EmptyState>
         <button type="button" className="btn btn-primary" onClick={() => { setPhase("loading"); load({ initial: true }); }}>
           🔄 Повторить
@@ -806,7 +926,7 @@ function App() {
               type="button"
               className="icon-btn"
               aria-label="Предыдущий месяц"
-              onClick={() => setView((v) => ({ y: v.m === 0 ? v.y - 1 : v.y, m: (v.m + 11) % 12 }))}
+              onClick={() => changeMonth(-1)}
             >
               ‹
             </button>
@@ -817,7 +937,7 @@ function App() {
               type="button"
               className="icon-btn"
               aria-label="Следующий месяц"
-              onClick={() => setView((v) => ({ y: v.m === 11 ? v.y + 1 : v.y, m: (v.m + 1) % 12 }))}
+              onClick={() => changeMonth(1)}
             >
               ›
             </button>
@@ -825,10 +945,7 @@ function App() {
               <button
                 type="button"
                 className="btn btn-ghost btn-small"
-                onClick={() => {
-                  const t = new Date();
-                  setView({ y: t.getFullYear(), m: t.getMonth() });
-                }}
+                onClick={showToday}
               >
                 Сегодня
               </button>
@@ -842,7 +959,7 @@ function App() {
               aria-label="Обновить данные"
               title="Обновить данные"
               onClick={() => load({ silent: false })}
-              disabled={syncing}
+              disabled={syncing || writing}
             >
               {syncing ? <span className="spinner spinner-mini" aria-hidden="true" /> : "↻"}
             </button>
@@ -854,7 +971,8 @@ function App() {
             <button
               type="button"
               className="btn btn-success"
-              onClick={() => setModal({ type: "add", dateISO: todayISO() })}
+              ref={addButtonRef}
+              onClick={(event) => openBooking({ type: "add", dateISO: todayISO() }, event)}
             >
               + Добавить бронь
             </button>
@@ -880,20 +998,16 @@ function App() {
       <main>
         <Calendar
           view={view}
+          selectedDate={selectedDate}
+          bookings={bookings}
           bookingsByDay={bookingsByDay}
-          onBarClick={(b) => setModal({ type: "edit", booking: b })}
-          onMoreClick={(iso) => setModal({ type: "day", dateISO: iso })}
-          onEmptyClick={(iso) => setModal({ type: "add", dateISO: iso })}
+          onSelect={setSelectedDate}
+          onAdd={(dateISO, event) => openBooking({ type: "add", dateISO }, event)}
+          onMore={(dateISO, event) => openBooking({ type: "day", dateISO }, event)}
+          onEdit={openEdit}
         />
 
-        <Legend
-          bookings={bookings}
-          tab={tab}
-          setTab={setTab}
-          query={query}
-          setQuery={setQuery}
-          onEdit={(b) => setModal({ type: "edit", booking: b })}
-        />
+        <Legend bookings={bookings} tab={tab} setTab={setTab} query={query} setQuery={setQuery} onEdit={openEdit} />
       </main>
 
       {modal && modal.type !== "day" ? (
@@ -911,21 +1025,19 @@ function App() {
                 }
           }
           editing={modal.type === "edit"}
-          onClose={() => setModal(null)}
-          onSave={handleSave}
-          onDelete={handleDelete}
+          onClose={closeModal}
+          onWrite={handleWrite}
         />
       ) : null}
-
-      {modal && modal.type === "day" ? (
-        <DayModal
+      {modal?.type === "day" && (
+        <DayDialog
           dateISO={modal.dateISO}
-          bookings={bookingsByDay.get(modal.dateISO) || []}
-          onClose={() => setModal(null)}
-          onEdit={(b) => setModal({ type: "edit", booking: b })}
+          bookings={bookingsByDay.get(modal.dateISO) ?? []}
+          onEdit={(booking) => setModal({ type: "edit", booking })}
           onAdd={() => setModal({ type: "add", dateISO: modal.dateISO })}
+          onClose={closeModal}
         />
-      ) : null}
+      )}
 
       <Toast toast={toast} />
     </div>
